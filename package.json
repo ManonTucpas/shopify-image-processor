@@ -1,0 +1,16 @@
+{
+  "name": "shopify-image-processor",
+  "version": "1.0.0",
+  "description": "Traitement automatique d'images Shopify",
+  "main": "index.js",
+  "scripts": {
+    "dev": "vercel dev",
+    "deploy": "vercel --prod"
+  },
+  "dependencies": {
+    "sharp": "^0.32.6"
+  },
+  "engines": {
+    "node": "22.x"
+  }
+}
