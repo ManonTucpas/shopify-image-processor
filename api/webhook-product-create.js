@@ -144,8 +144,17 @@ function isAlreadyProcessed(imageData) {
 /**
  * Récupère l'état ACTUEL des images d'un produit directement depuis
  * Shopify.
+ *
+ * Juste après un événement products/create, il arrive que le produit
+ * ne soit pas encore lisible en GET pendant une courte fenêtre
+ * (latence de cohérence interne à Shopify) — l'API renvoie alors un
+ * 404 "Invalid Product" alors que le produit existe bel et bien. On
+ * réessaie donc automatiquement quelques fois avant d'abandonner.
  */
-async function getProductImages(shopUrl, accessToken, productId) {
+async function getProductImages(shopUrl, accessToken, productId, attempt = 1) {
+  const MAX_ATTEMPTS = 5;
+  const RETRY_DELAY_MS = 1500;
+
   const response = await fetch(
     `https://${shopUrl}/admin/api/${SHOPIFY_API_VERSION}/products/${productId}/images.json`,
     {
@@ -155,6 +164,14 @@ async function getProductImages(shopUrl, accessToken, productId) {
       }
     }
   );
+
+  if (response.status === 404 && attempt < MAX_ATTEMPTS) {
+    console.log(
+      `Produit ${productId} pas encore disponible en lecture (tentative ${attempt}/${MAX_ATTEMPTS}), nouvelle tentative dans ${RETRY_DELAY_MS}ms`
+    );
+    await sleep(RETRY_DELAY_MS);
+    return getProductImages(shopUrl, accessToken, productId, attempt + 1);
+  }
 
   if (!response.ok) {
     const errorText = await response.text();
