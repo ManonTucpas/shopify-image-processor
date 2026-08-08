@@ -1,55 +1,87 @@
 // api/webhook-product-create.js
 const sharp = require('sharp');
+const { waitUntil } = require('@vercel/functions');
 
 const FRAME_SIZE = { width: 2048, height: 2048 };
 const MAX_IMAGE_SIZE = 1800;
 const SHOPIFY_API_VERSION = '2023-10';
 const RATE_LIMIT_DELAY_MS = 600; // ~2 req/s max côté REST Shopify
 
+// Étend la durée max de la fonction (par défaut 10s sur le plan Hobby)
+// pour laisser le temps au traitement en arrière-plan (waitUntil) de
+// se terminer, même sur un produit avec plusieurs images.
+export const config = {
+  maxDuration: 60
+};
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  const productData = req.body;
+  const productTitle = productData?.title || 'Sans titre';
+  const productId = productData?.id;
+
+  console.log(`🆕 Webhook reçu pour: "${productTitle}" (ID: ${productId})`);
+
+  if (!productId) {
+    return res.status(400).json({ status: 'error', message: 'productId manquant dans le payload' });
+  }
+
+  const SHOPIFY_SHOP_URL = process.env.SHOPIFY_SHOP_URL;
+  const SHOPIFY_ACCESS_TOKEN = process.env.SHOPIFY_ACCESS_TOKEN;
+
+  if (!SHOPIFY_SHOP_URL || !SHOPIFY_ACCESS_TOKEN) {
+    console.error("❌ Variables d'environnement Shopify manquantes");
+    return res.status(500).json({
+      status: 'error',
+      message: 'Configuration serveur invalide'
+    });
+  }
+
+  // ⭐ LE CORRECTIF CLÉ ⭐
+  // On répond à Shopify TOUT DE SUITE, avant de télécharger ou traiter
+  // la moindre image. C'est ça qui empêche Shopify de considérer le
+  // webhook comme "en échec" après 5 secondes et de le redéclencher —
+  // ce qui, avec le traitement séquentiel de plusieurs images, créait
+  // des exécutions concurrentes traitant chacune toutes les images
+  // (d'où le x2, x3... au carré observé).
+  //
+  // Le vrai traitement continue ensuite en arrière-plan via waitUntil,
+  // qui garde la fonction en vie après la réponse jusqu'à ce que le
+  // travail soit terminé (dans la limite de maxDuration ci-dessus).
+  res.status(200).json({
+    status: 'accepted',
+    message: `Traitement des images lancé pour ${productTitle}`,
+    product_id: productId
+  });
+
+  waitUntil(
+    processProductImages({
+      shopUrl: SHOPIFY_SHOP_URL,
+      accessToken: SHOPIFY_ACCESS_TOKEN,
+      productId,
+      productTitle
+    })
+  );
+}
+
+/**
+ * Traite toutes les images non-encadrées d'un produit. Exécuté en
+ * arrière-plan après que la réponse HTTP a déjà été envoyée à Shopify.
+ */
+async function processProductImages({ shopUrl, accessToken, productId, productTitle }) {
   try {
-    const productData = req.body;
-    const productTitle = productData.title || 'Sans titre';
-    const productId = productData.id;
-
-    console.log(`🆕 Webhook reçu pour: "${productTitle}" (ID: ${productId})`);
-
-    const SHOPIFY_SHOP_URL = process.env.SHOPIFY_SHOP_URL;
-    const SHOPIFY_ACCESS_TOKEN = process.env.SHOPIFY_ACCESS_TOKEN;
-
-    if (!SHOPIFY_SHOP_URL || !SHOPIFY_ACCESS_TOKEN) {
-      console.error("❌ Variables d'environnement Shopify manquantes");
-      return res.status(500).json({
-        status: 'error',
-        message: 'Configuration serveur invalide'
-      });
-    }
-
-    // IMPORTANT : on ne se fie PAS aux images contenues dans le payload
-    // du webhook. Shopify garantit une livraison "au moins une fois" et
-    // peut redélivrer le même événement plusieurs fois — avec, à chaque
-    // fois, EXACTEMENT le même payload (donc les mêmes dimensions
-    // d'origine, même si le traitement a déjà réussi entre-temps). Se
-    // baser sur le payload pour savoir "est-ce déjà traité ?" ne
-    // fonctionne donc pas de façon fiable.
-    //
-    // À la place, on relit l'état RÉEL et actuel des images du produit
-    // directement depuis Shopify. Comme ça, si l'événement est
-    // redélivré après un traitement réussi, on voit les vraies
-    // dimensions à jour (2048x2048) et on ignore ces images — quel que
-    // soit le nombre de redélivraisons.
-    const currentImages = await getProductImages(SHOPIFY_SHOP_URL, SHOPIFY_ACCESS_TOKEN, productId);
+    // On relit l'état RÉEL et actuel des images depuis Shopify plutôt
+    // que de se fier au payload du webhook (qui, en cas de
+    // redélivraison légitime malgré tout, contiendrait toujours les
+    // dimensions d'origine non-encadrées).
+    const currentImages = await getProductImages(shopUrl, accessToken, productId);
 
     if (!currentImages || currentImages.length === 0) {
       console.log(`Aucune image à traiter pour le produit "${productTitle}"`);
-      return res.status(200).json({
-        status: 'success',
-        message: 'Produit sans images à traiter'
-      });
+      return;
     }
 
     const imagesToProcess = currentImages.filter((img) => !isAlreadyProcessed(img));
@@ -61,61 +93,36 @@ export default async function handler(req, res) {
 
     if (imagesToProcess.length === 0) {
       console.log('Toutes les images sont déjà traitées, rien à faire');
-      return res.status(200).json({
-        status: 'success',
-        message: 'Toutes les images étaient déjà traitées',
-        processed_images: 0,
-        skipped_images: skippedCount,
-        total_images: currentImages.length
-      });
+      return;
     }
 
     console.log(`🖼️ Traitement séquentiel de ${imagesToProcess.length} image(s)`);
 
-    // Traitement séquentiel : delete+create fait deux appels API par
-    // image, et le REST Admin API de Shopify limite le débit à environ
-    // 2 requêtes/seconde. Un traitement en parallèle sur plusieurs
-    // images ferait courir le risque de 429 (rate limit) ou d'appels
-    // delete/create qui se chevauchent entre deux images différentes.
+    // Séquentiel : delete+create fait deux appels API par image, et le
+    // REST Admin API de Shopify limite le débit à environ 2
+    // requêtes/seconde.
     let processedCount = 0;
-    const errors = [];
 
     for (const imageData of imagesToProcess) {
       try {
         const success = await processOneImage(imageData, {
-          shopUrl: SHOPIFY_SHOP_URL,
-          accessToken: SHOPIFY_ACCESS_TOKEN,
+          shopUrl,
+          accessToken,
           productId,
           productTitle
         });
         if (success) processedCount++;
       } catch (error) {
         console.error(`❌ Erreur sur l'image ${imageData.src}:`, error.message);
-        errors.push({ src: imageData.src, error: error.message });
       }
       await sleep(RATE_LIMIT_DELAY_MS);
     }
 
     console.log(
-      `✅ Traitement terminé: ${processedCount}/${imagesToProcess.length} image(s) traitée(s), ${skippedCount} ignorée(s)`
+      `✅ Traitement terminé pour "${productTitle}": ${processedCount}/${imagesToProcess.length} image(s) traitée(s), ${skippedCount} ignorée(s)`
     );
-
-    return res.status(200).json({
-      status: errors.length === 0 ? 'success' : 'partial_success',
-      message: `Images traitées pour ${productTitle}`,
-      product_id: productId,
-      processed_images: processedCount,
-      skipped_images: skippedCount,
-      total_images: currentImages.length,
-      errors: errors.length > 0 ? errors : undefined
-    });
   } catch (error) {
-    console.error('❌ Erreur dans le webhook:', error);
-    return res.status(500).json({
-      status: 'error',
-      message: 'Erreur interne du serveur',
-      error: error.message
-    });
+    console.error(`❌ Erreur traitement arrière-plan pour le produit ${productId}:`, error);
   }
 }
 
@@ -136,8 +143,7 @@ function isAlreadyProcessed(imageData) {
 
 /**
  * Récupère l'état ACTUEL des images d'un produit directement depuis
- * Shopify (et non depuis le payload du webhook, qui peut être un
- * doublon d'un événement déjà traité).
+ * Shopify.
  */
 async function getProductImages(shopUrl, accessToken, productId) {
   const response = await fetch(
@@ -162,8 +168,7 @@ async function getProductImages(shopUrl, accessToken, productId) {
 /**
  * Télécharge l'image, l'encadre, puis remplace l'image d'origine par
  * delete + create (le contenu binaire d'une image Shopify ne peut pas
- * être remplacé via un simple PUT — c'est documenté et confirmé par
- * Shopify : il faut supprimer puis recréer).
+ * être remplacé via un simple PUT).
  *
  * La position et le texte alt d'origine sont repris pour ne pas
  * perturber l'ordre de la galerie du produit.
@@ -174,10 +179,8 @@ async function processOneImage(imageData, { shopUrl, accessToken, productId, pro
   const imageResponse = await fetch(imageData.src);
   if (!imageResponse.ok) {
     // Si l'image a déjà été supprimée par un traitement précédent
-    // (ex: redélivraison tardive d'un webhook déjà traité), le
-    // téléchargement échoue en 404. On ne considère pas ça comme une
-    // vraie erreur à investiguer : on log et on passe simplement à la
-    // suite, sans rien dupliquer.
+    // (redélivraison résiduelle, edge case rare), le téléchargement
+    // échoue en 404 : on ignore proprement plutôt que de dupliquer.
     if (imageResponse.status === 404) {
       console.log(`Image déjà supprimée/remplacée entre-temps, on ignore: ${imageData.src}`);
       return false;
@@ -191,8 +194,7 @@ async function processOneImage(imageData, { shopUrl, accessToken, productId, pro
   const framedImage = await processImageWithFrame(originalImage, FRAME_SIZE, MAX_IMAGE_SIZE);
 
   // 1. Supprimer l'image d'origine — et VÉRIFIER que ça a réussi avant
-  //    de continuer. Si le delete échoue, on s'arrête là : mieux vaut
-  //    laisser l'image originale intacte que de risquer un doublon.
+  //    de continuer.
   const deleteSuccess = await deleteShopifyImage(shopUrl, accessToken, productId, imageData.id);
   if (!deleteSuccess) {
     throw new Error(`Échec de la suppression de l'image ${imageData.id}, traitement annulé pour cette image`);
@@ -210,11 +212,6 @@ async function processOneImage(imageData, { shopUrl, accessToken, productId, pro
   );
 
   if (!uploadSuccess) {
-    // L'originale est déjà supprimée à ce stade : on log fort, car
-    // c'est le seul cas où le produit peut se retrouver avec une image
-    // en moins. Ça doit être investigué manuellement plutôt que
-    // ré-essayé automatiquement (pour ne pas risquer de dupliquer si
-    // l'upload a en fait partiellement réussi côté Shopify).
     console.error(
       `⚠️ ATTENTION: l'image originale ${imageData.id} a été supprimée mais la nouvelle n'a pas pu être créée. Produit ${productId} à vérifier manuellement.`
     );
